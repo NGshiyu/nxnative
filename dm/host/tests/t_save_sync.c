@@ -1664,6 +1664,199 @@ int main(int argc, char **argv) {
         }
         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_USER"); unsetenv("DM_SAVE_SYNC_CHOICE");
     }
+
+    printf("(24) destination-bound history and multi-program shared save identity\n");
+    {
+        char droot[1200], dev[1200], cloudA[1200], cloudB[1200], cloudC[1200], linkA[1200];
+        char cfA[1400], cfB[1400], cfC[1400], sf[1400], rep[1024];
+        snprintf(droot, sizeof droot, "%s/dest-switch", root);
+        snprintf(dev, sizeof dev, "%s/save", droot);
+        snprintf(cloudA, sizeof cloudA, "%s/cloudA", droot);
+        snprintf(cloudB, sizeof cloudB, "%s/cloudB", droot);
+        snprintf(cloudC, sizeof cloudC, "%s/cloudC", droot);
+        snprintf(linkA, sizeof linkA, "%s/linkA", droot);
+        snprintf(cfA, sizeof cfA, "%s/%s/save.dmsync", cloudA, DM_GAME_ID);
+        snprintf(cfB, sizeof cfB, "%s/%s/save.dmsync", cloudB, DM_GAME_ID);
+        snprintf(cfC, sizeof cfC, "%s/%s/save.dmsync", cloudC, DM_GAME_ID);
+        snprintf(sf, sizeof sf, "%s/prog.dat", dev);
+        mkd(dev); mkd(cloudA); mkd(cloudB); mkd(cloudC);
+        CHECK(!symlink(cloudA, linkA), "dest-switch: create symlink alias to cloudA");
+
+        // Repro 1: sync destination A (v1), switch to destination B and save v2, return to destination A (still v1):
+        // report must flag conflict=1 and mount must never silently roll back v2 to v1.
+        CHECK(session(dev, cloudA, "prog.dat", "v1") == 0 && cloud_has(cfA, droot, "prog.dat", "v1"),
+              "dest-switch: destination A synced v1");
+        set_mtime(sf, 1700000100);
+        // Re-sync v1 with earlier timestamp so cfA has mtime 1700000100.
+        {
+            ss_meta mv1; char p_tmp[1400];
+            snprintf(p_tmp, sizeof p_tmp, "%s/%s", cloudA, DM_GAME_ID); mkd(p_tmp);
+            CHECK(!ss_pack(dev, DM_GAME_ID, cfA, &mv1) && mv1.saved == 1700000100, "dest-switch: seed cfA timestamp");
+        }
+        // Switching to symlink alias of cloudA keeps the same canonical destination (no false conflict).
+        CHECK(!launcher_report(dev, linkA, 0, 2000, rep, sizeof rep) && strstr(rep, "conflict=0"),
+              "dest-switch: symlink alias to destination A reports no conflict");
+        // Switch to empty destination B, save v2 (newer timestamp), sync to B.
+        CHECK(session(dev, cloudB, "prog.dat", "v2") == 0 && cloud_has(cfB, droot, "prog.dat", "v2"),
+              "dest-switch: destination B synced v2");
+        CHECK(cloud_has(cfA, droot, "prog.dat", "v1"), "dest-switch: destination A still holds v1");
+        // Return to destination A: unmatched history must report conflict=1 (not conflict=0).
+        CHECK(!launcher_report(dev, cloudA, 0, 2000, rep, sizeof rep) && strstr(rep, "cloud=1 ") && strstr(rep, "conflict=1"),
+              "dest-switch: returning to destination A reports conflict=1 (%s)", rep);
+        // Mount with DM_SAVE_SYNC_CHOICE=ask must keep local v2 and not roll back to v1.
+        CHECK(run(dev, cloudA, NULL, NULL, "ask", cfA, READABLE) == NOT_SENT && same(sf, "v2") && cloud_has(cfA, droot, "prog.dat", "v1"),
+              "dest-switch: mount with ask keeps v2 and does not roll back to v1");
+        // Mount without front-end choice picks newer v2 (not stale v1), backs up v1, and updates A.
+        CHECK(run(dev, cloudA, NULL, NULL, NULL, cfA, READABLE) == 0 && same(sf, "v2") && cloud_has(cfA, droot, "prog.dat", "v2"),
+              "dest-switch: mount without choice keeps newer v2 and updates destination A");
+
+        // Direct switch from synced destination A (v2) to destination C already holding older v0 (no intermediate save):
+        // must report conflict=1 and never silently pull v0 over v2.
+        {
+            char seedC[1200], seedCf[1400]; ss_meta mv0;
+            snprintf(seedC, sizeof seedC, "%s/seedC/save", droot); mkd(seedC);
+            snprintf(seedCf, sizeof seedCf, "%s/prog.dat", seedC); put(seedCf, "v0"); set_mtime(seedCf, 1700000000);
+            snprintf(p, sizeof p, "%s/%s", cloudC, DM_GAME_ID); mkd(p);
+            CHECK(!ss_pack(seedC, DM_GAME_ID, cfC, &mv0), "dest-switch: seed destination C with older v0");
+        }
+        CHECK(!launcher_report(dev, cloudC, 0, 2000, rep, sizeof rep) && strstr(rep, "conflict=1"),
+              "dest-switch: switching directly to destination C holding older v0 reports conflict=1");
+        CHECK(run(dev, cloudC, NULL, NULL, "ask", cfC, READABLE) == NOT_SENT && same(sf, "v2") && cloud_has(cfC, droot, "prog.dat", "v0"),
+              "dest-switch: direct switch to destination C with ask does not roll back v2 to v0");
+
+        // Legacy destination-less .sync file: silent upgrade when local == remote, conflict when local != remote even if base == local.
+        {
+            char sp[1400]; ss_meta cur;
+            CHECK(!ss_scan(dev, &cur), "legacy .sync: scan current v2");
+            snprintf(sp, sizeof sp, "%s.sync", dev);
+            { FILE *f = fopen(sp, "w"); fprintf(f, "base\t%s\n", cur.hash); fclose(f); }
+            // Diverged destination C (v0) with legacy base == local (v2): must NOT roll back!
+            CHECK(!launcher_report(dev, cloudC, 0, 2000, rep, sizeof rep) && strstr(rep, "conflict=1"),
+                  "legacy .sync: diverged cloud with legacy base==local reports conflict=1");
+            CHECK(run(dev, cloudC, NULL, NULL, "ask", cfC, READABLE) == NOT_SENT && same(sf, "v2"),
+                  "legacy .sync: mount with ask does not roll back over legacy base");
+            // Matching destination A (v2): reports no conflict and silently upgrades .sync with cloud/title/user lines.
+            CHECK(!launcher_report(dev, cloudA, 0, 2000, rep, sizeof rep) && strstr(rep, "conflict=0"),
+                  "legacy .sync: matching cloud reports no conflict");
+            CHECK(run(dev, cloudA, NULL, NULL, "ask", cfA, READABLE) == 0 && same(sf, "v2"),
+                  "legacy .sync: matching mount succeeds");
+            char buf[2048] = ""; FILE *f = fopen(sp, "r"); size_t got = f ? fread(buf, 1, sizeof buf - 1, f) : 0; if (f) fclose(f); buf[got] = 0;
+            CHECK(strstr(buf, "cloud\t") && strstr(buf, "title\t") && strstr(buf, "user\t0"),
+                  "legacy .sync: matching mount upgrades .sync with destination, title, and user");
+        }
+
+        // Repro 2: multi-program applications share one DM_SAVE and sync under program 0's stable application title ID.
+        {
+            char mroot[1200], prof[1400], msave[1200], mcloud[1200], mf[1400];
+            char cf0[1400], cf1[1400], cf2[1400];
+            snprintf(mroot, sizeof mroot, "%s/multi-prog", root);
+            snprintf(prof, sizeof prof, "%s/game_profile.tsv", mroot);
+            snprintf(msave, sizeof msave, "%s/save", mroot);
+            snprintf(mcloud, sizeof mcloud, "%s/cloud", mroot);
+            snprintf(mf, sizeof mf, "%s/slot.dat", msave);
+            snprintf(cf0, sizeof cf0, "%s/010049900F546000/save.dmsync", mcloud);
+            snprintf(cf1, sizeof cf1, "%s/010049900F546001/save.dmsync", mcloud);
+            snprintf(cf2, sizeof cf2, "%s/010049900F546002/save.dmsync", mcloud);
+            mkd(msave); mkd(mcloud);
+            put(prof,
+                "[program 0]\n"
+                "id\t010049900F546000\n"
+                "name\tSuper Mario 3D All-Stars\n"
+                "program_id\t0x010049900F546000\n"
+                "modules\tmain sdk\n"
+                "[program 1]\n"
+                "id\t010049900F546001\n"
+                "name\tSuper Mario 64\n"
+                "program_id\t0x010049900F546001\n"
+                "modules\tmain sdk\n"
+                "[program 2]\n"
+                "id\t010049900F546002\n"
+                "name\tSuper Mario Sunshine\n"
+                "program_id\t0x010049900F546002\n"
+                "modules\tmain sdk\n");
+
+            // Program 0 syncs v1 under 010049900F546000.
+            fflush(stdout); fflush(stderr);
+            pid_t mp = fork();
+            if (!mp) {
+                setenv("DM_PROGRAM", "0", 1);
+                if (!dm_game_load_file(prof)) _exit(90);
+                setenv("DM_SAVE", msave, 1); setenv("DM_SAVE_SYNC", mcloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+                int bad = strcmp(DM_GAME_ID, "010049900F546000") != 0 || strcmp(dm_save_title(), "010049900F546000") != 0;
+                bad += h_fs_MountSave("save", NULL) != RES_OK;
+                bad += write_save("save:/slot.dat", "v1") != RES_OK || h_fs_Commit("save") != RES_OK;
+                if (save_sync_flush(10000) != 1) bad += NOT_SENT;
+                _exit(bad);
+            }
+            CHECK(child_status(mp) == 0 && cloud_has(cf0, mroot, "slot.dat", "v1"),
+                  "multi-prog: program 0 syncs v1 under application ID 010049900F546000");
+
+            // Program 1 (Super Mario 64) shares DM_SAVE, saves v2, and syncs under the SAME application ID 010049900F546000.
+            fflush(stdout); fflush(stderr);
+            mp = fork();
+            if (!mp) {
+                setenv("DM_PROGRAM", "1", 1);
+                if (!dm_game_load_file(prof)) _exit(90);
+                setenv("DM_SAVE", msave, 1); setenv("DM_SAVE_SYNC", mcloud, 1); setenv("DM_SAVE_SYNC_CHOICE", "ask", 1);
+                int bad = strcmp(DM_GAME_ID, "010049900F546001") != 0 || strcmp(dm_save_title(), "010049900F546000") != 0;
+                bad += h_fs_MountSave("save", NULL) != RES_OK;
+                bad += write_save("save:/slot.dat", "v2") != RES_OK || h_fs_Commit("save") != RES_OK;
+                if (save_sync_flush(10000) != 1) bad += NOT_SENT;
+                _exit(bad);
+            }
+            CHECK(child_status(mp) == 0 && same(mf, "v2") && cloud_has(cf0, mroot, "slot.dat", "v2") && !exists(cf1) && !exists(cf2),
+                  "multi-prog: program 1 updates shared 010049900F546000 archive with v2 and creates no child archive");
+
+            // Return to Program 0: report says no conflict, mount keeps v2 (no rollback).
+            {
+                char mrep[1024] = "";
+                fflush(stdout); fflush(stderr);
+                mp = fork();
+                if (!mp) {
+                    setenv("DM_PROGRAM", "0", 1);
+                    if (!dm_game_load_file(prof)) _exit(90);
+                    int r = save_sync_report_user(msave, dm_save_title(), mcloud, 0, 2000, mrep, sizeof mrep);
+                    _exit(r != 0 || !strstr(mrep, "conflict=0") || !strstr(mrep, "cloud=1 "));
+                }
+                CHECK(child_status(mp) == 0, "multi-prog: returning to program 0 reports cloud=1 conflict=0");
+            }
+            fflush(stdout); fflush(stderr);
+            mp = fork();
+            if (!mp) {
+                setenv("DM_PROGRAM", "0", 1);
+                if (!dm_game_load_file(prof)) _exit(90);
+                setenv("DM_SAVE", msave, 1); setenv("DM_SAVE_SYNC", mcloud, 1); setenv("DM_SAVE_SYNC_CHOICE", "ask", 1);
+                int bad = h_fs_MountSave("save", NULL) != RES_OK;
+                if (save_sync_flush(10000) != 1) bad += NOT_SENT;
+                _exit(bad);
+            }
+            CHECK(child_status(mp) == 0 && same(mf, "v2") && cloud_has(cf0, mroot, "slot.dat", "v2"),
+                  "multi-prog: returning to program 0 keeps v2 in step with no rollback");
+
+            // Cross-prefix Switch 2 Edition child (0100965017338000 -> 0400965017338001) also resolves dm_save_title() to program 0.
+            char prof2[1400];
+            snprintf(prof2, sizeof prof2, "%s/jamboree_profile.tsv", mroot);
+            put(prof2,
+                "[program 0]\n"
+                "id\t0100965017338000\n"
+                "name\tSuper Mario Party Jamboree\n"
+                "program_id\t0x0100965017338000\n"
+                "modules\tmain sdk\n"
+                "[program 1]\n"
+                "id\t0400965017338001\n"
+                "name\tJamboree TV\n"
+                "program_id\t0x0400965017338001\n"
+                "modules\tmain sdk\n");
+            fflush(stdout); fflush(stderr);
+            mp = fork();
+            if (!mp) {
+                setenv("DM_PROGRAM", "1", 1);
+                if (!dm_game_load_file(prof2)) _exit(90);
+                _exit(strcmp(DM_GAME_ID, "0400965017338001") != 0 || strcmp(dm_save_title(), "0100965017338000") != 0);
+            }
+            CHECK(child_status(mp) == 0, "multi-prog: Switch 2 child program 0400965017338001 resolves dm_save_title() to 0100965017338000");
+        }
+    }
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
     if (!fails) rm_tree(root);
     return fails != 0;
