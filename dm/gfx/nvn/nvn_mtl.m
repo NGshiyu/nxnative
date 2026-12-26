@@ -3798,6 +3798,7 @@ typedef struct {
     int order;              // ordering barriers arrived after non-writing draws (1 primitives, 2 fragments)
     int late_res;           // open pass has a draw reading memory in a stage after the vertex stage
     int vdraws;             // draws since last vertex-stage barrier (bit 0 vertex, bit 1 task/mesh)
+    uint16_t att_wrote;     // planes cleared or written in this pass (FB_DS_* bits, colour slot k at bit k + 2)
 } nvn_rp_state_t;
 static nvn_rp_state_t g_rp;
 static uint64_t g_order_vbar;   // ordering barriers kept inside the pass as a vertex-to-vertex barrier (prog_swrites)
@@ -13349,6 +13350,12 @@ static void *rp_begin_ex_(int clear_only) {
     }
     uint32_t ds_clear = (R.clear_d && (att_mask & AD_MASK_DEPTH) ? FB_DS_DEPTH : 0) |
                         (R.clear_s && (att_mask & AD_MASK_STENCIL) ? FB_DS_STENCIL : 0);
+    uint16_t att_cleared = (uint16_t)(
+        ((att_mask & AD_MASK_DEPTH) && pd.depthAttachment.loadAction == MTLLoadActionClear && !fam_san_d ? FB_DS_DEPTH : 0) |
+        ((att_mask & AD_MASK_STENCIL) && pd.stencilAttachment.loadAction == MTLLoadActionClear && !fam_san_s ? FB_DS_STENCIL : 0));
+    for (int i = 0; i < R.rt.n && i < 8; i++)
+        if ((att_mask >> i & 1) && pd.colorAttachments[i].loadAction == MTLLoadActionClear && !fam_san_c[i]) att_cleared |= (uint16_t)(1u << (i + 2));
+    g_rp.att_wrote = att_cleared;
     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
     {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
         uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.att_bytes = pass_att_bytes; g_pass.dup_omit = dup_omit;
@@ -32980,14 +32987,14 @@ static inline __attribute__((always_inline)) void fb_prepare(__unsafe_unretained
         !(g_fb_pool_seq && g_fb_pool_seq == g_draw_seq) &&
         fb_texu_clean(fs, &fs->fb_c_ugen, fs->fb_c_rcg, fs->fb_c_ubdv, fs->fb_c_pgen, fs->fb_c_np, fs->fb_c_tb), 1)) {
         g_draw_seq++; g_fb_n = 0;
-        if (__builtin_expect((fs->fb_c_cmask & ~g_fb_wmask) != 0, 0)) {
+        if (__builtin_expect((fs->fb_c_cmask & ~g_fb_wmask) != 0 && !S.rast_discard, 0)) {   // a discarding draw writes no attachment
             uint32_t chm = S.chmask.mask;
             chm = (chm | (chm >> 1)) & 0x55555555u; chm = (chm | (chm >> 2)) & 0x11111111u;
             chm = (chm | (chm >> 3)) & 0x03030303u; chm = (chm | (chm >> 6)) & 0x000f000fu;
             g_fb_wmask |= fs->fb_c_cmask & ((chm | (chm >> 12)) & 0xffu) & (fs->rf.color_known ? fs->rf.color_mask : 0xffu);
         }
         uint32_t dsw_want = (uint32_t)((S.ds.dt && S.ds.dw) ? FB_DS_DEPTH : 0) | (S.ds.st ? FB_DS_STENCIL : 0);
-        if (__builtin_expect(fs->fb_c_has_depth && (dsw_want & ~g_fb_dwrote) != 0, 0)) {
+        if (__builtin_expect(fs->fb_c_has_depth && (dsw_want & ~g_fb_dwrote) != 0 && !S.rast_discard, 0)) {
             if (!(g_fb_dwrote & FB_DS_DEPTH) && S.ds.dt && S.ds.dw) g_fb_dwrote |= FB_DS_DEPTH;
             if (!(g_fb_dwrote & FB_DS_STENCIL) && S.ds.st && (S.st_wmask[0] || S.st_wmask[1]) &&
                 (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP ||
@@ -33006,7 +33013,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
     __unsafe_unretained NvShader *fs = pr->sh[1];   // the program holds it
     fb_pass_sync();
     uint32_t dsw = 0;
-    if (R.rt.depth) {
+    if (R.rt.depth && !S.rast_discard) {
         if (S.ds.dt && S.ds.dw) dsw |= FB_DS_DEPTH;
         if (S.ds.st && (S.st_wmask[0] || S.st_wmask[1]) && (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP
             || S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP)) dsw |= FB_DS_STENCIL;
@@ -33021,7 +33028,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
     uint32_t chm = S.chmask.mask;
     chm = (chm | (chm >> 1)) & 0x55555555u; chm = (chm | (chm >> 2)) & 0x11111111u;
     chm = (chm | (chm >> 3)) & 0x03030303u; chm = (chm | (chm >> 6)) & 0x000f000fu;
-    uint32_t wm = rt_cmask & ((chm | (chm >> 12)) & 0xffu) & (fs->rf.color_known ? fs->rf.color_mask : 0xffu);
+    uint32_t wm = S.rast_discard ? 0 : rt_cmask & ((chm | (chm >> 12)) & 0xffu) & (fs->rf.color_known ? fs->rf.color_mask : 0xffu);
     if (__builtin_expect(g_enc && (wm & g_fb_rmask), 0)) { g_fb_split++; rp_end(); fb_pass_sync(); }   // an earlier draw of this pass read an attachment this one writes: it must not see these writes
     if (__builtin_expect(g_enc && (dsw & g_fb_dread), 0)) fb_ds_before_write(dsw);
     ubo_local_rc urc; urc.probed = 0;
@@ -35635,6 +35642,59 @@ static void ad_flush_mid(int why, __unsafe_unretained NvShader *sh) {
     [g_enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
     g_rp.ad_flushed = 1; g_prim_pend = 0; g_rp_wrote_buf = 0; rpw_clear(); ad_clear(); if (g_ad_pd) ad_note(g_ad_pd, g_rp.ad_mask);   // the pass's own stores are still to come
 }
+// A pre-fragment stage that samples an attachment the open pass cleared or drew into: the texture still holds what an earlier pass stored, as this pass's results reach it only when the
+// pass ends, and Metal has no barrier from the fragment stage back to the vertex stage inside a pass. End the pass (a clear still waiting for this draw's pass gets one of its own); ad_draw then orders the next pass's vertex work after its stores (g_rpw).
+// Without this only the fragment stage was covered (fb_prepare's snapshots). A read of an attachment the pass has only loaded stays in it.
+static uint64_t g_vtx_split;
+// Whether the view texture tid reads the level and a layer attachment k (8: depth) is drawn at, as fb_prepare tests it: a vertex stage reading mip N - 1 or another layer while the pass draws mip N
+// is not feedback. A pass that merged the draws of several layers, a 3D target and a view of a view are taken as overlapping
+static int vtx_view_hits(int k, int tid) {
+    uint64_t aser; int lv, sl; rt_sub(&R.rt, k, &aser, &lv, &sl);
+    os_unfair_lock_lock(&g_rmu); void *tv = NULL; tex_fast_rid(tid, &tv); id<MTLTexture> t = (__bridge id<MTLTexture>)tv; os_unfair_lock_unlock(&g_rmu);
+    if (!t) return 1;
+    id<MTLTexture> base = t.parentTexture ? t.parentTexture : t; NSUInteger tl = t.parentTexture ? t.parentRelativeLevel : 0, ts = t.parentTexture ? t.parentRelativeSlice : 0;
+    if (base.parentTexture) return 1;
+    if ((NSUInteger)lv < tl || (NSUInteger)lv >= tl + t.mipmapLevelCount) return 0;
+    if (g_rp.sm_pass || g_rp.fsp_pass || base.textureType == MTLTextureType3D) return 1;
+    MTLTextureType tt = t.textureType; int cube = tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray;
+    NSUInteger tn = (tt == MTLTextureType2DArray || tt == MTLTextureTypeCubeArray || tt == MTLTextureType2DMultisampleArray ? t.arrayLength : 1) * (cube ? 6 : 1);
+    const tex_t *rt = k == 8 ? R.rt.depth : R.rt.color[k];
+    const view_t *v = k == 8 ? &R.rt.dview : &R.rt.cview[k];
+    int has_v = k == 8 ? R.rt.has_dview : R.rt.has_cview[k];
+    uint32_t an = rt_view_layers(rt, v, has_v, lv, sl);
+    return (NSUInteger)sl < ts + tn && ts < (NSUInteger)sl + an;
+}
+static int vtx_split_stage(__unsafe_unretained NvShader *sh, int st, uint32_t color, uint32_t ds) {   // sh's texture slots, bound at stage st
+    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; if (b->kind != NVN_RB_TEX || b->reg >= NTEX) continue;
+        int tid = bound_tex_id(bound_tex(st, b->reg)); if (tid < 0) continue; uint64_t ser = tid_ser(tid); if (!ser) continue;
+        int hit = ds && R.rt.depth && R.rt.depth->serial == ser && vtx_view_hits(8, tid);
+        for (int k = 0; k < R.rt.n && k < 8 && !hit; k++) hit = (color >> k & 1) && R.rt.color[k] && R.rt.color[k]->serial == ser && vtx_view_hits(k, tid);
+        if (!hit) continue;
+        static int once; if (!once++) MLOG("a pre-fragment stage samples an attachment its own pass clears or wrote: the pass ends before the draw (first case pass %llu, shader %s)", (unsigned long long)(g_stat_pass + !g_enc), sh->key);
+        PD("M %llu stage %d samples ser=%llu, which the pass %s; split here", (unsigned long long)(g_stat_pass + !g_enc), st, (unsigned long long)ser, g_enc ? "wrote" : "would clear");
+        g_vtx_split++; if (!g_enc) rp_begin_ex(1);
+        rp_end(); return 1; }
+    return 0;
+}
+static __attribute__((noinline)) void vtx_feedback_split(__unsafe_unretained NvProg *pr) {
+    if (!pr) return;
+    uint32_t color = 0, ds = 0;
+    if (g_enc) { color = (uint32_t)g_rp.att_wrote >> 2; ds = g_rp.att_wrote & FB_DS_BOTH; }
+    else {   // the pass this draw opens would clear them as it loads
+        if (!R.has_rt) return;
+        for (int k = 0; k < R.rt.n && k < 8; k++) if (R.clear_c[k]) color |= 1u << k;
+        ds = (R.clear_d ? FB_DS_DEPTH : 0) | (R.clear_s ? FB_DS_STENCIL : 0);
+    }
+    if (!color && !ds) return;
+    if (__builtin_expect(!pr->ad_built, 0)) ad_prog_build(pr);
+    for (uint16_t m = pr->ad_ltex & 0x1du; m; m &= (uint16_t)(m - 1)) {
+        int st = __builtin_ctz(m); __unsafe_unretained NvShader *sh = pr->sh[st];
+        if (sh && vtx_split_stage(sh, st == 0 && sh->stage == 4 ? 4 : st, color, ds)) return;
+    }
+    // Native task / mesh draws and lean geometry reach draw() with a stand-in raster program: their own stages, bound where ad_draw looks for them
+    if (g_mtk.on && ((g_mtk.ts && vtx_split_stage(g_mtk.ts, 3, color, ds)) || (g_mtk.ms && vtx_split_stage(g_mtk.ms, 4, color, ds)))) return;
+    if (g_geo_mesh.on && g_geo_mesh.lean) vtx_split_stage(g_geo_mesh.lean, 2, color, ds);
+}
 // Before each draw of a draw pass (after encode_args and any pass-reopen recovery): the writer kinds of the draw's program, and, in a relaxed pass whose flush is not encoded yet, any active stage's texture reads
 static void ad_draw(__unsafe_unretained NvProg *pr) {
     if (!pr || !barrier_game()) return;
@@ -36057,6 +36117,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (!rt_sampled) rt_sub_check(pr);
     if (rt_sampled) { static int once; if (!once++) MLOG("same-target continuation: a draw in the continued pass samples an attachment; split here (first case pass %llu)", g_stat_pass);
         PD("M %llu a draw in the continued pass samples an attachment (%s); split here", g_stat_pass, g_dsr_why ?: "?"); { static int nw; if (nw++ < 6) MLOG("continued pass split: %s (pass %llu)", g_dsr_why ?: "?", g_stat_pass); } rp_end(); }
+    if (pr) {
+        if (__builtin_expect(!pr->ad_built, 0)) ad_prog_build(pr);
+        if (__builtin_expect((pr->ad_ltex & 0x1du) != 0 || g_mtk.on || g_geo_mesh.on, 0)) vtx_feedback_split(pr);   // before order_draw: a split leaves nothing to order in the pass
+    }
     if (__builtin_expect(g_enc && pr && pr->c_sw != 1 && (g_rp.order || g_rp.vdraws), 0)) order_draw(pr, g_rp.sm_pass || g_geo_mesh.on || g_mtk.on || g_pvm.on);   // a write after an ordering barrier or earlier draws in the pass
     if (g_enc && g_vis_counting && g_vis_need && g_vis_n >= VIS_SLOTS) rp_end();   // this draw's query needs a slot and the buffer is bound for the whole pass: the next pass begins with a new one (rp_begin_ex)
     if (g_enc && g_rp_aw && (!R.has_sc || (long)R.sc.x + R.sc.w > (long)g_rp_aw || (long)R.sc.y + R.sc.h > (long)g_rp_ah)) rp_end();   // leaves the pass's render area
@@ -36372,6 +36436,14 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (__builtin_expect(passdump(), 0)) draw_passdump_cold(pr, dw, di, prim, g_ed.sc, tw, th);
     g_kd_force = 0;
     udc_note_draw(pr, raster_mask);
+    g_rp.att_wrote |= (uint16_t)((raster_mask & (uint32_t)~g_pass.dup_omit & 0xffu) << 2);
+    if (!S.rast_discard && R.rt.depth && (g_rp.att_wrote & FB_DS_BOTH) != FB_DS_BOTH) {
+        if (g_pass.hd && S.ds.dt && S.ds.dw) g_rp.att_wrote |= FB_DS_DEPTH;
+        if (g_pass.hs && S.ds.st && (S.st_wmask[0] || S.st_wmask[1]) &&
+            (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP ||
+             S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP))
+            g_rp.att_wrote |= FB_DS_STENCIL;
+    }
     fbd_draw_note(pr, mp, g_ed.sc, g_mtk.on);
     if (__builtin_expect(pr && pr->c_sw != 1, 0)) swrite_note(pr);
     if (__builtin_expect(!g_rp.late_res, 0)) order_note(pr);
@@ -39820,6 +39892,9 @@ static void clear_tex_tri(id<MTLTexture> t, unsigned lv, unsigned l0, const p_cl
     }
 }
 static void clr_note(int slot, int depth, int stencil) {   // as udc_note_draw for a draw: the attachment was written (unwritten-attachment store)
+    if (slot >= 0 && slot < 8) g_rp.att_wrote |= (uint16_t)(1u << (slot + 2));
+    if (depth) g_rp.att_wrote |= FB_DS_DEPTH;
+    if (stencil) g_rp.att_wrote |= FB_DS_STENCIL;
     for (int i = 0; i < g_nsd; i++) { sd_att *t = &g_sd[i];
         if ((t->depth == 0 && slot >= 0 && t->idx == slot) || (t->depth == 1 && depth) || (t->depth == 2 && stencil)) { t->wrote = t->rast = 1; t->wwhy = 2; } }
 }
@@ -39844,7 +39919,7 @@ static void clear_color_tri(const p_clear_color *c) {
         else if (kind == 2) { si = !(f == f) ? 0 : f >= 2147483520.f ? INT32_MAX : f <= -2147483648.f ? INT32_MIN : (int32_t)f; memcpy(&v[i], &si, 4); }
         else memcpy(&v[i], &f, 4); }
     clr_tri(en, ps, ds, sc, v, 0, 0, g_pass.tw, g_pass.th); clr_note(at, 0, 0); g_ua_rp_bar = g_fb_bar;
-    fb_snap_invalidate(R.rt.color[at]->serial);
+    fb_pass_sync(); g_fb_wmask |= 1u << at; fb_snap_invalidate(R.rt.color[at]->serial);
     if (!g_clr_tri[0]++) MLOG("mid-pass / partial-mask / partial-scissor color clear: drawn as a full-pass triangle (first case pass %llu slot %d mask %#x scissor %lu,%lu %lux%lu)", g_stat_pass, at, mask,
                               (unsigned long)sc.x, (unsigned long)sc.y, (unsigned long)sc.width, (unsigned long)sc.height);
     PD("c %llu color clear drawn as a triangle slot%d ser=%llu mask=%#x scissor=%lu,%lu,%lu,%lu color=%g,%g,%g,%g", g_stat_pass, at, (unsigned long long)R.rt.color[at]->serial, mask,
