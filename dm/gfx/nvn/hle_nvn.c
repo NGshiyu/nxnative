@@ -6100,6 +6100,7 @@ uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
 // run_buffer_range gets the bytes of [a, a+n) alone, not the rest of its first and last page
 static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp);
 static int run_buffer_range(const uint8_t *p, uint64_t n, uint64_t arg);
+static int run_backing_hits(const uint8_t *p, uint64_t n, uint64_t arg);
 static int vpt_walk_locked(const struct vpool *v, uint64_t a, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg) {
     int r = 0;
     const uint8_t *rs = NULL, *re = NULL; uint64_t o = a - (uint64_t)(uintptr_t)v->base;
@@ -6110,7 +6111,7 @@ static int vpt_walk_locked(const struct vpool *v, uint64_t a, uint64_t n, uint64
         if (!e->phys) continue;
         if (e->shadow) { if (fn == run_written && e->wst > arg) { r = 1; break; } continue; }   // shadow copy: its own stamp, not under physical dirty protection
         uint64_t b = 0, k = 0x1000;
-        if (fn == run_buffer_range) { if (at < o) b = o - at; if (k > o + n - at) k = o + n - at; }
+        if (fn == run_buffer_range || fn == run_backing_hits) { if (at < o) b = o - at; if (k > o + n - at) k = o + n - at; }
         if (rs && e->phys + b == re) { re += k - b; continue; }
         if (rs) r = fn(rs, (uint64_t)(re - rs), arg);
         rs = e->phys + b; re = e->phys + k;
@@ -6135,7 +6136,9 @@ int nvn_sparse_backing_hits(const void *pool, uint64_t a, uint64_t n, nvn_buffer
 // writes. The caller rejects writes through virtual mappings, and a shadow
 // mapping retains the conservative wait.
 int nvn_sparse_backing_address_hits(uint64_t a, uint64_t n, nvn_buffer_range_test hits) {
-    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    if (!n || !atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    uint64_t hi = n > UINT64_MAX - a ? UINT64_MAX : a + n;
+    if (vpool_outside_bbox(a, hi)) return 0;
     int found = 0;
     os_unfair_lock_lock(&g_vp_mu);
     int i = vpool_first_ending_after(a);

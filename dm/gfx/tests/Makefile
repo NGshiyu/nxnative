@@ -1345,6 +1345,9 @@ check_t_sparse_pool_cache: RUN_ENV = MTL_DEBUG_LAYER=1
 t_sparse_copy: $(OBJ_DIR)/t/t_sparse_copy.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_sparse_copy: RUN_ENV = MTL_DEBUG_LAYER=1
+t_ubd_alias: $(OBJ_DIR)/t/t_ubd_alias.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+check_t_ubd_alias: RUN_ENV = MTL_DEBUG_LAYER=1
 
 # Depth bounds (t_depth_bounds.m): real Apple10+ hardware rejection/pass + encoder-call caching, on and off the encode thread
 t_depth_bounds: $(OBJ_DIR)/t/t_depth_bounds.m.o $(MTL_T_NOHLE_OBJ)

@@ -124,7 +124,7 @@ static int tf_job_cpu(NvShader *vs, uint32_t count, uint32_t primitive, const p_
 // storage buffer, a uniform binding the shadows cannot give) or writes over one does not join: the pass ends and the updates land before it, as before every tf_prepare
 static int tf_update_waits(NvProg *pr, const p_draw *dw, const nvn_tf_job *j) {
     if (!g_nubd) return 0;
-    for (int b = 0; b < 4; b++) if (j->stride[b] && j->args[0]) { uint64_t lo = S.tf[b].addr + j->offset[b]; if (ubd_hits(lo, lo + (uint64_t)j->args[0] * j->stride[b])) return 1; }
+    for (int b = 0; b < 4; b++) if (j->stride[b] && j->args[0]) { uint64_t lo = S.tf[b].addr + j->offset[b], len = (uint64_t)j->args[0] * j->stride[b]; if (len > UINT64_MAX - lo || ubd_overlaps_phys(lo, lo + len)) return 1; }
     return ubd_conflict(pr, dw, NULL);
 }
 // Whether a capture's vertex stage writes memory, or reads it through a binding whose range tf_order does not take from the state (a texture, an image, a buffer texture,
