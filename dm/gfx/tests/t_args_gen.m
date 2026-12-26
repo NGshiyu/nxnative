@@ -710,5 +710,82 @@ int main(void) { @autoreleasepool {
         mtl_reg_tex(930, NULL, NULL); mtl_reg_tex(931, NULL, NULL);
         mtl_tex_release(&st1); mtl_tex_release(&st2);
     }
+
+    // 7. Lazy c[1] materialization on first NVN_RB_C1 bind, content deduplication across keys, dedicated isolation, and ae == nil dispatch.
+    {
+        NSError *c1err = nil;
+        id<MTLLibrary> c1lib = [g_dev newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "struct Args { constant uint *c1 [[id(0)]]; device uint *out [[id(1)]]; };\n"
+             "kernel void rd_c1(constant Args &a [[buffer(0)]]) { a.out[0] = a.c1[0]; a.out[1] = a.c1[1]; }\n"
+            options:nil error:&c1err];
+        if (!c1lib) { fprintf(stderr, "c1 compile: %s\n", c1err.localizedDescription.UTF8String); return 1; }
+        id<MTLFunction> c1fn = [c1lib newFunctionWithName:@"rd_c1"];
+        id<MTLComputePipelineState> c1ps = [g_dev newComputePipelineStateWithFunction:c1fn error:&c1err];
+        if (!c1ps) { fprintf(stderr, "c1 pso: %s\n", c1err.localizedDescription.UTF8String); return 1; }
+
+        uint32_t vals[4] = {0x11223344u, 0x55667788u, 0, 0};
+        uint64_t cnt0 = g_c1_count;
+        int saved_c1_valid = g_c1_full_valid;
+        NSMutableSet<NSString *> *saved_c1_full = g_c1_full;
+        g_c1_full_valid = 1;
+        g_c1_full = [NSMutableSet setWithObject:@"c1ded00000000003"];
+
+        NvShader *sa = [[NvShader alloc] initCompact];
+        NvShader *sb = [[NvShader alloc] initCompact];
+        NvShader *sd = [[NvShader alloc] initCompact];
+        NvShader *sz = [[NvShader alloc] initCompact];
+        NvShader *arr[4] = {sa, sb, sd, sz};
+        const char *keys[4] = {"c1nza00000000001_b", "c1nzb00000000002_b", "c1ded00000000003_b", "c1zer00000000004_b"};
+        for (int i = 0; i < 4; i++) {
+            arr[i]->stage = 5; arr[i]->fn = c1fn;
+            strlcpy(arr[i]->key, keys[i], sizeof arr[i]->key);
+            arr[i]->rf.nb = 2;
+            arr[i]->rf.b = calloc(2, sizeof(nvn_rbind));
+            arr[i]->rf.b_cap = 2;
+            arr[i]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_C1, .aid = 0};
+            arr[i]->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1, .rw = 1};
+            size_t c1len = sizeof vals;
+            arr[i]->rf.has_c1 = 1; arr[i]->rf.c1_len = (uint16_t)c1len;
+            arr[i]->rf.c1 = calloc(c1len, sizeof(uint8_t));
+            if (i < 3) memcpy(arr[i]->rf.c1, vals, sizeof vals);
+        }
+
+        uint8_t *c1pool = NULL;
+        if (posix_memalign((void **)&c1pool, getpagesize(), 4096) != 0) abort();
+        memset(c1pool, 0xaa, 4096);
+        mtl_pool_add(c1pool, 4096);
+        uint32_t *c1out = (uint32_t *)c1pool;
+        mtl_sub_begin();
+        id<MTL4ComputeCommandEncoder> en_c1 = enc_c_begin();
+        p_bind_buf b_out = {.stage = 5, .index = 0, .addr = (uint64_t)(uintptr_t)c1out, .size = 64};
+        state_op(OP_BIND_SSBO, &b_out);
+        CHECK(sa->ae == nil && sa->c1buf == nil && g_c1_count == cnt0, "lazy c1 has no allocation and ae==nil before first bind");
+        enc_c_pso(en_c1, c1ps);
+        encode_args((id)en_c1, sa, 5, 0);
+        enc_c_dispatch(en_c1, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+        CHECK(sa->c1buf != nil && !sa->rf.c1 && g_c1_count == cnt0 + 1 && sa->ae == nil && sa->arg_len == 16,
+              "first NVN_RB_C1 bind lazily allocates slice, frees rf.c1, and encodes with ae==nil");
+        c1_ensure(sb);
+        CHECK(sb->c1buf == sa->c1buf && sb->c1_gpu == sa->c1_gpu && sb->c1off == sa->c1off && !sb->rf.c1 && g_c1_count == cnt0 + 1,
+              "identical non-zero c1 deduplicates across distinct keys");
+        c1_ensure(sd);
+        CHECK(sd->c1buf != nil && !(sd->c1buf == sa->c1buf && sd->c1off == sa->c1off) && !sd->rf.c1 && g_c1_count == cnt0 + 2,
+              "dedicated c1 stays isolated from non-dedicated slice");
+        b_out.addr = (uint64_t)(uintptr_t)(c1out + 4);
+        state_op(OP_BIND_SSBO, &b_out);
+        encode_args((id)en_c1, sz, 5, 0);
+        enc_c_dispatch(en_c1, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+        CHECK(sz->c1_zero && !sz->c1buf && !sz->rf.c1 && g_c1_count == cnt0 + 2,
+              "all-zero c1 binds shared zero_bank without allocating a c1 slice");
+        enc_c_end(en_c1);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "lazy c1 GPU submission completed"); mtl_drain();
+        CHECK(c1out[0] == 0x11223344u && c1out[1] == 0x55667788u, "GPU read materialized lazy c1 values");
+        CHECK(c1out[4] == 0u && c1out[5] == 0u, "GPU read zeros from shared zero_bank for all-zero c1");
+
+        mtl_pool_del(c1pool); free(c1pool);
+        g_c1_full_valid = saved_c1_valid;
+        g_c1_full = saved_c1_full;
+    }
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }
