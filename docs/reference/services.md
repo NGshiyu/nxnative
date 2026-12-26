@@ -1370,6 +1370,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Borderlands 2: Game of the Year Edition](../../dm/games/010096F00FF22000/README.md).
 - **Check:** `t_front_input` covers the script defaults and explicit overrides. On the rebuilt Mac development host, Finder took desktop focus during the unskipped intro and remained active through class selection. Confirmation reached `SGS_Started` with a pawn. The strap guide still reported its applet open and close. `t_oe` passed its applet focus checks.
 
+### The Home quit prompt keeps the game out of focus after another app is clicked
+
+- **Symptom:** on the Mac with [Controllers in the background](../settings.md#controllers-in-the-background) on (`DM_PAD_BACKGROUND=1`), another app is clicked while the Home button's quit prompt is open. The prompt closes, but a game that pauses or mutes itself out of focus stays so while the controller plays on, until its own window is clicked. The log shows `quit prompt closed, the window lost the focus` with no `oe focus state → 1` after it.
+- **Cause:** the opening prompt tells the game that it is out of focus (`dm_focus_set(2)`) and releases the controllers. Closed with B or Home it gave both back; closed by the window (`hq_close`: another app, a dialog of the game's) it gave back neither, right only when the game loses its focus with the window. With background controllers it does not (`g_focus_keep`), so nothing else set the state. The other way round, a click on the window of a game played in the background told the game that it was in focus with the prompt still open.
+- **Fix:** `front_mac_focus_state` (`front_mac_input.h`) derives Horizon's focus state in one place from window key/minimized/modal state, `g_focus_keep`, and whether the Home quit prompt is open. `hq_close` runs after `input_sync`, syncs focus through that helper, and re-reads controllers when `g_in.pad_on` is still on; window key/minimize observers and `hq_changed` all sync through the same helper, so clicking the game window leaves focus with an open prompt.
+- **Check:** `t_front_input` (`dm/host/tests`) covers `front_mac_focus_state` across default mode, `DM_PAD_BACKGROUND=1`, and `DM_PAD_BACKGROUND=1 DM_FOCUS_KEEP=0` for prompt open/close, ResignKey, BecomeKey, minimize/deminiaturize, and in-app modal dialogs.
+- **Found on:** reading the code; no game run.
+
 ### A foreground applet leaves an AlwaysSuspend game running
 
 - **Symptom:** the profile selector is still open when the game crashes with a watchdog timeout. Cyberpunk 2077's watchdog reaches an undefined instruction at `main+0xd22624` after counting 120 seconds of `SleepThread` intervals.
